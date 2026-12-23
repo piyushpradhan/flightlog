@@ -159,6 +159,23 @@ def test_ack_silences_rule_for_job():
     assert cron_run("ddd000ddd000", 2, 1, result=ERR)[1] is None
 
 
+# ---------------------------------------------------------------- recovered errors, pacing, doc edits
+
+def test_recovered_errors_are_not_swallowed_errors():
+    r = run([ev(1, name="read_file", status="error"), ev(2, name="read_file")] + HEALTHY[2:])
+    assert "swallowed_errors" not in [f["rule"] for f in rules.evaluate(r, BASE)]
+
+
+def test_sleep_pacing_does_not_count_as_loop():
+    events = [{**ev(i, name="terminal", argkey="same"), "target": "sleep 30"} for i in range(6)] + HEALTHY[6:]
+    assert "loop" not in [f["rule"] for f in rules.evaluate(run(events), BASE)]
+
+
+def test_doc_edit_claim_needs_no_test():
+    edit = {**ev(1, name="patch"), "target": "docs/README.md"}
+    assert "unverified_claim" not in [f["rule"] for f in rules.evaluate(code_run(edit), None)]
+
+
 # ---------------------------------------------------------------- reliability
 
 def test_hooks_fail_open_on_garbage():

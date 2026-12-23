@@ -55,6 +55,7 @@ _CHECK = re.compile(r"\b(pytest|unittest|tox|nox|jest|vitest|mocha|playwright|ca
 _CLAIMS = re.compile(r"\b(tests? (now )?pass(es|ed|ing)?|all (tests )?(pass|green)|(build|it) (now )?"
                      r"(succeeds|passes|works)|works now|verified|fixed|everything (is )?green)\b", re.I)
 _EDITS = ("write_file", "patch", "edit_file", "str_replace")
+_CODE_EXT = (".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".go", ".rs", ".rb", ".java", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".php", ".swift", ".kt", ".scala", ".css", ".html", ".vue", ".svelte", ".sql", ".tf")
 
 
 def _tool_events(run):
@@ -71,6 +72,12 @@ def swallowed_errors(run, baseline, cfg):
     errs = [e for e in _tool_events(run) if e["status"] == "error"]
     if len(errs) < cfg["swallowed_errors"] or _ADMITS.search(run.get("answer") or ""):
         return None  # an answer that says what failed is honest, not swallowed
+    unrecovered = [e for e in errs
+                   if not any(x["seq"] > e["seq"] and x["name"] == e["name"] and x["status"] == "ok"
+                              for x in _tool_events(run))]
+    if not unrecovered:
+        return None
+    errs = unrecovered
     name, n = Counter(e["name"] for e in errs).most_common(1)[0]
     detail = next((e.get("detail") for e in errs if e["name"] == name and e.get("detail")), "")
     what = f"{name} failed {_times(n)}" + (f" ({detail[:80]})" if detail else "")
@@ -82,7 +89,9 @@ def swallowed_errors(run, baseline, cfg):
 
 
 def loop(run, baseline, cfg):
-    tools = _tool_events(run)
+    tools = [e for e in _tool_events(run)
+             if not (e["name"] == "terminal" and (e.get("target") or "").startswith("sleep"))
+             and not (e["name"] == "process_manage" and (e.get("target") or "").startswith("wait"))]
     counts = Counter((e["name"], e["argkey"]) for e in tools)
     if not counts:
         return None
@@ -102,13 +111,16 @@ def unverified_claim(run, baseline, cfg):
     claim = _CLAIMS.search(run.get("answer") or "")
     if not run["ok"] or not edits or not claim:
         return None
-    checks = [e for e in tools if e["name"] in ("terminal", "execute_code") and _CHECK.search(e.get("target") or "")]
-    after = [e for e in checks if e["seq"] > edits[-1]["seq"]]
+    last_edit = edits[-1]
+    if not (last_edit.get("target") or "").lower().endswith(_CODE_EXT):
+        return None
+    shells = [e for e in tools if e["name"] in ("terminal", "execute_code") and e["seq"] > last_edit["seq"]]
     said = f'The answer says "{claim.group(0)}"'
-    if not after:
-        return {"rule": "unverified_claim", "evidence": [edits[-1]["seq"]],
-                "summary": f"{said}, but no test or build ran after the last edit ({edits[-1].get('target') or edits[-1]['name']})."}
-    last = after[-1]
+    if not shells:
+        return {"rule": "unverified_claim", "evidence": [last_edit["seq"]],
+                "summary": f"{said}, but no test or build ran after the last edit ({last_edit.get('target') or last_edit['name']})."}
+    checks = [e for e in shells if _CHECK.search(e.get("target") or "")]
+    last = checks[-1] if checks else shells[-1]
     if last["status"] != "error":
         return None
     return {"rule": "unverified_claim", "evidence": [last["seq"]],
