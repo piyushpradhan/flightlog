@@ -203,6 +203,29 @@ def test_tripwire_asks_human_on_fifth_repeat():
     assert bb.pre_tool_call(tool_name="terminal", args={"command": "ls"}, session_id="tw") is None
 
 
+def test_cron_job_id_resolves_from_session_title():
+    import sqlite3
+    home = Path(tempfile.mkdtemp())
+    prev = os.environ.get("HERMES_HOME")
+    os.environ["HERMES_HOME"] = str(home)
+    try:
+        (home / "cron").mkdir()
+        (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{"id": "abc123abc123", "name": "nightly-audit"}]}))
+        conn = sqlite3.connect(home / "state.db")
+        conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, source TEXT)")
+        conn.execute("INSERT INTO sessions VALUES (?, ?, ?)",
+                     ("local-deadbeef", "nightly-audit \u00b7 Dec 20 12:50", "cron"))
+        conn.commit()
+        conn.close()
+        assert bb._resolve_job_id("local-deadbeef", "cron") == "abc123abc123"
+        assert bb._resolve_job_id("discord-1234", "discord") is None
+    finally:
+        if prev is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = prev
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in list(globals().items()) if n.startswith("test_")]
     for name, fn in tests:
