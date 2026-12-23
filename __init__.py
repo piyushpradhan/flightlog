@@ -11,7 +11,9 @@ import functools
 import hashlib
 import json
 import logging
+import os
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -32,6 +34,44 @@ _read_lock = threading.Lock()
 
 MAX_EVENTS_PER_RUN = 5000
 _CRON_SESSION = re.compile(r"^cron_([0-9a-f]+)_\d{8}_\d{6}")
+_CRON_TITLE_TS = re.compile(r"\s*·\s*[A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}\s*$")
+# Jobs renamed in cron/jobs.json still leave their old name in old session titles.
+_LEGACY_JOB_NAMES = {"exo-continuous": "78ec5981432e"}
+
+
+def _resolve_job_id(session_id: str, platform: str) -> Optional[str]:
+    """Cron job id: legacy cron_<id>_<ts> ids, else the session title -> cron/jobs.json."""
+    try:
+        m = _CRON_SESSION.match(session_id or "")
+        if m:
+            return m.group(1)
+        if platform != "cron" and not (session_id or "").startswith("local-"):
+            return None
+        home = os.environ.get("HERMES_HOME") or os.path.join(os.path.expanduser("~"), ".hermes")
+        db_path = os.path.join(home, "state.db")
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1)
+        try:
+            row = conn.execute("SELECT title, source FROM sessions WHERE id=?", (session_id,)).fetchone()
+        finally:
+            conn.close()
+        if not row or row[1] != "cron" or not row[0]:
+            return None
+        title = row[0]
+        with open(os.path.join(home, "cron", "jobs.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        jobs = data.get("jobs", data) if isinstance(data, dict) else data
+        name = _CRON_TITLE_TS.sub("", title).strip()
+        for job in jobs:
+            if isinstance(job, dict) and job.get("name") and " ".join(job["name"].split())[:60].strip() == name:
+                return job.get("id") or None
+        for job in jobs:  # fallback: titles like "cron 00868a8fcc93"
+            if isinstance(job, dict) and job.get("id"):
+                jid = job["id"]
+                if title == jid or title == f"cron {jid}" or title.startswith(f"cron {jid} "):
+                    return jid
+        return _LEGACY_JOB_NAMES.get(name)
+    except Exception:
+        return None
 
 
 def _safe(fn):
@@ -228,13 +268,16 @@ def _conn():
 
 
 def _judge(run: Run) -> List[Dict[str, Any]]:
-    if run.findings is None:
+    # A second evaluation once the job id is known runs at on_session_end; findings that need a
+    # baseline appear in the DB / CLI / dashboard from then on, not in the already-delivered footer.
+    if run.findings is None or (run.job_id and not getattr(run, "_judged_with_job", False)):
         baseline, silenced = None, frozenset()
         if run.job_id:
             with _read_lock:
                 baseline = rules.baseline_from(store.healthy_runs(_conn(), run.job_id))
                 silenced = store.silenced_rules(_conn(), run.job_id)
         run.findings = rules.evaluate(run.as_rule_input(), baseline, _cfg["rules"], silenced)
+        run._judged_with_job = bool(run.job_id)
     return run.findings
 
 
@@ -271,6 +314,8 @@ def on_session_end(session_id: str = "", completed: bool = True, interrupted: bo
     if run is None:
         return
     run.platform = run.platform or platform
+    if not run.job_id:
+        run.job_id = _resolve_job_id(run.session_id, run.platform)
     run.model = run.model or model
     outcome = "interrupted" if interrupted else ("ok" if completed and run.ok else "failed")
     run.ok = outcome == "ok"

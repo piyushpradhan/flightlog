@@ -159,6 +159,23 @@ def test_ack_silences_rule_for_job():
     assert cron_run("ddd000ddd000", 2, 1, result=ERR)[1] is None
 
 
+# ---------------------------------------------------------------- recovered errors, pacing, doc edits
+
+def test_recovered_errors_are_not_swallowed_errors():
+    r = run([ev(1, name="read_file", status="error"), ev(2, name="read_file")] + HEALTHY[2:])
+    assert "swallowed_errors" not in [f["rule"] for f in rules.evaluate(r, BASE)]
+
+
+def test_sleep_pacing_does_not_count_as_loop():
+    events = [{**ev(i, name="terminal", argkey="same"), "target": "sleep 30"} for i in range(6)] + HEALTHY[6:]
+    assert "loop" not in [f["rule"] for f in rules.evaluate(run(events), BASE)]
+
+
+def test_doc_edit_claim_needs_no_test():
+    edit = {**ev(1, name="patch"), "target": "docs/README.md"}
+    assert "unverified_claim" not in [f["rule"] for f in rules.evaluate(code_run(edit), None)]
+
+
 # ---------------------------------------------------------------- reliability
 
 def test_hooks_fail_open_on_garbage():
@@ -184,6 +201,29 @@ def test_tripwire_asks_human_on_fifth_repeat():
     assert out[:4] == [None] * 4 and out[4]["action"] == "approve"
     bb.on_session_end(session_id="tw")
     assert bb.pre_tool_call(tool_name="terminal", args={"command": "ls"}, session_id="tw") is None
+
+
+def test_cron_job_id_resolves_from_session_title():
+    import sqlite3
+    home = Path(tempfile.mkdtemp())
+    prev = os.environ.get("HERMES_HOME")
+    os.environ["HERMES_HOME"] = str(home)
+    try:
+        (home / "cron").mkdir()
+        (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{"id": "abc123abc123", "name": "nightly-audit"}]}))
+        conn = sqlite3.connect(home / "state.db")
+        conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, source TEXT)")
+        conn.execute("INSERT INTO sessions VALUES (?, ?, ?)",
+                     ("local-deadbeef", "nightly-audit \u00b7 Dec 20 12:50", "cron"))
+        conn.commit()
+        conn.close()
+        assert bb._resolve_job_id("local-deadbeef", "cron") == "abc123abc123"
+        assert bb._resolve_job_id("discord-1234", "discord") is None
+    finally:
+        if prev is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = prev
 
 
 if __name__ == "__main__":
